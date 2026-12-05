@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>マインスイーパー 六角形グリッド</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { background:#111827; }
+  #hexCanvas { display:block; cursor:pointer; touch-action:none; }
+  .cell-num-1{fill:#3b82f6}
+  .cell-num-2{fill:#22c55e}
+  .cell-num-3{fill:#ef4444}
+  .cell-num-4{fill:#8b5cf6}
+  .cell-num-5{fill:#f97316}
+  .cell-num-6{fill:#06b6d4}
+</style>
+</head>
+<body class="min-h-screen flex flex-col items-center py-6 px-2">
+
+<h1 class="text-2xl font-bold text-yellow-400 mb-4">💣 Hex Minesweeper</h1>
+
+<!-- Controls -->
+<div class="flex flex-wrap gap-3 mb-4 justify-center">
+  <button onclick="setDifficulty('easy')" id="btn-easy" class="px-4 py-2 rounded-lg bg-green-600 text-white font-bold text-sm hover:bg-green-500 transition" aria-label="初級">初級 7×7 / 10地雷</button>
+  <button onclick="setDifficulty('mid')" id="btn-mid" class="px-4 py-2 rounded-lg bg-yellow-600 text-white font-bold text-sm hover:bg-yellow-500 transition" aria-label="中級">中級 10×10 / 25地雷</button>
+  <button onclick="setDifficulty('hard')" id="btn-hard" class="px-4 py-2 rounded-lg bg-red-700 text-white font-bold text-sm hover:bg-red-600 transition" aria-label="上級">上級 13×13 / 50地雷</button>
+  <button onclick="newGame()" class="px-4 py-2 rounded-lg bg-blue-600 text-white font-bold text-sm hover:bg-blue-500 transition" aria-label="新しいゲーム">🔄 新しいゲーム</button>
+</div>
+
+<!-- Status bar -->
+<div class="flex gap-6 mb-4 text-center">
+  <div>
+    <div class="text-2xl" id="mineDisplay">💣</div>
+    <div id="mineCount" class="text-white font-bold">10</div>
+    <div class="text-xs text-gray-400">残り地雷</div>
+  </div>
+  <div>
+    <div class="text-2xl">⏱️</div>
+    <div id="timer" class="text-white font-bold">0:00</div>
+    <div class="text-xs text-gray-400">経過</div>
+  </div>
+  <div>
+    <div class="text-2xl">🏆</div>
+    <div id="bestTime" class="text-white font-bold">--:--</div>
+    <div class="text-xs text-gray-400">ベスト</div>
+  </div>
+</div>
+
+<!-- Canvas -->
+<div class="overflow-auto max-w-full">
+  <canvas id="hexCanvas" role="application" aria-label="六角形マインスイーパーグリッド" tabindex="0"></canvas>
+</div>
+
+<!-- Message -->
+<div id="msgArea" class="mt-4 text-xl font-bold hidden"></div>
+<div class="mt-4 text-xs text-gray-500">左クリック: 開く ／ 右クリック: 旗 ／ スマホ: タップ=開く、長押し=旗</div>
+
+<script>
+// ===== Hex Grid (offset coords: flat-top, odd-r) =====
+const DIFFICULTIES = {
+  easy:  {cols:7,  rows:7,  mines:10},
+  mid:   {cols:10, rows:10, mines:25},
+  hard:  {cols:13, rows:13, mines:50},
+};
+const HEX_SIZE = 28; // radius
+
+let difficulty = 'easy';
+let grid = [];
+let cols = 7, rows = 7, mines = 10;
+let gameState = 'waiting'; // waiting, playing, won, lost
+let firstClick = true;
+let flagCount = 0;
+let openCount = 0;
+let timerInterval = null;
+let elapsed = 0;
+let bestTimes = JSON.parse(localStorage.getItem('hexms_best') || '{}');
+
+const canvas = document.getElementById('hexCanvas');
+const ctx = canvas.getContext('2d');
+
+// Hex geometry (flat-top)
+function hexCorner(cx, cy, size, i) {
+  const angle = Math.PI / 180 * (60 * i);
+  return [cx + size * Math.cos(angle), cy + size * Math.sin(angle)];
+}
+function hexCenter(col, row) {
+  const w = Math.sqrt(3) * HEX_SIZE;
+  const h = 2 * HEX_SIZE;
+  let x = col * w + (row % 2 === 1 ? w / 2 : 0) + HEX_SIZE * 1.2;
+  let y = row * h * 0.75 + HEX_SIZE * 1.2;
+  return [x, y];
+}
+function canvasSize() {
+  const w = Math.sqrt(3) * HEX_SIZE;
+  const h = 2 * HEX_SIZE;
+  return [
+    cols * w + w + HEX_SIZE * 2.4,
+    rows * h * 0.75 + h + HEX_SIZE * 2.4,
+  ];
+}
+
+// Hex neighbors (offset: flat-top, even-row vs odd-row)
+function neighbors(col, row) {
+  const dirs = row % 2 === 0
+    ? [[-1,-1],[0,-1],[-1,0],[1,0],[-1,1],[0,1]]
+    : [[0,-1],[1,-1],[-1,0],[1,0],[0,1],[1,1]];
+  return dirs.map(([dc,dr]) => [col+dc, row+dr]).filter(([c,r]) => c>=0&&r>=0&&c<cols&&r<rows);
+}
+
+// Init grid
+function initGrid() {
+  grid = [];
+  for (let r = 0; r < rows; r++) {
+    grid[r] = [];
+    for (let c = 0; c < cols; c++) {
+      grid[r][c] = {mine:false, open:false, flagged:false, count:0};
+    }
+  }
+}
+
+function placeMines(safeCol, safeRow) {
+  const safe = new Set();
+  safe.add(safeRow + ',' + safeCol);
+  neighbors(safeCol, safeRow).forEach(([c,r]) => safe.add(r+','+c));
+
+  let placed = 0;
+  while (placed < mines) {
+    const r = Math.floor(Math.random() * rows);
+    const c = Math.floor(Math.random() * cols);
+    if (!grid[r][c].mine && !safe.has(r+','+c)) {
+      grid[r][c].mine = true;
+      placed++;
+    }
+  }
+  // Count
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (!grid[r][c].mine) {
+        grid[r][c].count = neighbors(c, r).filter(([nc,nr]) => grid[nr][nc].mine).length;
+      }
+    }
+  }
+}
+
+// Hit test
+function hexHit(mx, my) {
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const [hx, hy] = hexCenter(c, r);
+      const dx = mx - hx, dy = my - hy;
+      if (Math.sqrt(dx*dx+dy*dy) < HEX_SIZE * 0.95) return [c, r];
+    }
+  }
+  return null;
+}
+
+// Draw
+const NUM_COLORS = ['','#60a5fa','#4ade80','#f87171','#a78bfa','#fb923c','#67e8f9','#f9a8d4'];
+function draw() {
+  const [cw, ch] = canvasSize();
+  canvas.width = cw; canvas.height = ch;
+  ctx.clearRect(0,0,cw,ch);
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const cell = grid[r][c];
+      const [hx, hy] = hexCenter(c, r);
+      ctx.beginPath();
+      for (let i = 0; i < 6; i++) {
+        const [px, py] = hexCorner(hx, hy, HEX_SIZE - 1.5, i);
+        i === 0 ? ctx.moveTo(px,py) : ctx.lineTo(px,py);
+      }
+      ctx.closePath();
+
+      if (cell.open) {
+        ctx.fillStyle = cell.mine ? '#7f1d1d' : '#1f2937';
+        ctx.fill();
+        ctx.strokeStyle = '#374151';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        if (cell.mine && gameState === 'lost') {
+          ctx.fillStyle = '#ef4444';
+          ctx.font = `bold ${HEX_SIZE}px sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('💣', hx, hy);
+        } else if (!cell.mine && cell.count > 0) {
+          ctx.fillStyle = NUM_COLORS[cell.count] || '#fff';
+          ctx.font = `bold ${Math.round(HEX_SIZE*0.72)}px sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(cell.count, hx, hy);
+        }
+      } else if (cell.flagged) {
+        ctx.fillStyle = '#374151';
+        ctx.fill();
+        ctx.strokeStyle = '#6b7280';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.font = `${HEX_SIZE * 0.75}px sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('🚩', hx, hy);
+      } else {
+        // Closed
+        const grad = ctx.createRadialGradient(hx-4,hy-4,2,hx,hy,HEX_SIZE);
+        grad.addColorStop(0,'#4b5563');
+        grad.addColorStop(1,'#1f2937');
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.strokeStyle = '#6b7280';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+    }
+  }
+
+  if (gameState === 'won') {
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(0,0,cw,ch);
+    ctx.font = `bold ${Math.round(HEX_SIZE*1.5)}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#facc15';
+    ctx.fillText('🎉 クリア！', cw/2, ch/2);
+  }
+}
+
+// Open cell
+function openCell(c, r) {
+  const cell = grid[r][c];
+  if (cell.open || cell.flagged) return;
+  cell.open = true;
+  openCount++;
+  if (cell.count === 0 && !cell.mine) {
+    neighbors(c, r).forEach(([nc, nr]) => openCell(nc, nr));
+  }
+}
+
+function handleClick(c, r, isFlag) {
+  if (gameState === 'lost' || gameState === 'won') return;
+  const cell = grid[r][c];
+
+  if (isFlag) {
+    if (cell.open) return;
+    cell.flagged = !cell.flagged;
+    flagCount += cell.flagged ? 1 : -1;
+    document.getElementById('mineCount').textContent = mines - flagCount;
+    draw();
+    return;
+  }
+
+  if (cell.flagged) return;
+
+  if (firstClick) {
+    firstClick = false;
+    placeMines(c, r);
+    gameState = 'playing';
+    startTimer();
+  }
+
+  if (cell.mine) {
+    cell.open = true;
+    gameState = 'lost';
+    stopTimer();
+    // Reveal all mines
+    for (let rr=0;rr<rows;rr++) for(let cc=0;cc<cols;cc++) {
+      if(grid[rr][cc].mine) grid[rr][cc].open=true;
+    }
+    draw();
+    document.getElementById('msgArea').textContent = '💥 ゲームオーバー';
+    document.getElementById('msgArea').className = 'mt-4 text-xl font-bold text-red-400';
+    document.getElementById('msgArea').classList.remove('hidden');
+    return;
+  }
+
+  openCell(c, r);
+  const total = cols * rows - mines;
+  if (openCount >= total) {
+    gameState = 'won';
+    stopTimer();
+    // Record best
+    const key = difficulty;
+    if (!bestTimes[key] || elapsed < bestTimes[key]) {
+      bestTimes[key] = elapsed;
+      localStorage.setItem('hexms_best', JSON.stringify(bestTimes));
+      updateBestDisplay();
+    }
+    document.getElementById('msgArea').textContent = '🎉 クリア！ ' + formatTime(elapsed);
+    document.getElementById('msgArea').className = 'mt-4 text-xl font-bold text-yellow-400';
+    document.getElementById('msgArea').classList.remove('hidden');
+  }
+  draw();
+}
+
+// Timer
+function startTimer() {
+  elapsed = 0;
+  timerInterval = setInterval(() => {
+    elapsed++;
+    document.getElementById('timer').textContent = formatTime(elapsed);
+  }, 1000);
+}
+function stopTimer() {
+  clearInterval(timerInterval);
+  timerInterval = null;
+}
+function formatTime(s) {
+  return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0');
+}
+function updateBestDisplay() {
+  const bt = bestTimes[difficulty];
+  document.getElementById('bestTime').textContent = bt ? formatTime(bt) : '--:--';
+}
+
+// New Game
+function setDifficulty(d) {
+  difficulty = d;
+  ['easy','mid','hard'].forEach(dd => {
+    document.getElementById('btn-'+dd).className = `px-4 py-2 rounded-lg font-bold text-sm hover:opacity-90 transition text-white ` + (
+      dd==='easy'?'bg-green-600':dd==='mid'?'bg-yellow-600':'bg-red-700'
+    ) + (dd===d?' ring-2 ring-white':'');
+  });
+  newGame();
+}
+function newGame() {
+  stopTimer();
+  const cfg = DIFFICULTIES[difficulty];
+  cols = cfg.cols; rows = cfg.rows; mines = cfg.mines;
+  flagCount = 0; openCount = 0; firstClick = true;
+  gameState = 'waiting';
+  document.getElementById('mineCount').textContent = mines;
+  document.getElementById('timer').textContent = '0:00';
+  document.getElementById('msgArea').classList.add('hidden');
+  updateBestDisplay();
+  initGrid();
+  draw();
+}
+
+// Event: left click / right click
+canvas.addEventListener('click', e => {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const mx = (e.clientX - rect.left) * scaleX;
+  const my = (e.clientY - rect.top) * scaleY;
+  const hit = hexHit(mx, my);
+  if (hit) handleClick(hit[0], hit[1], false);
+});
+canvas.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const mx = (e.clientX - rect.left) * scaleX;
+  const my = (e.clientY - rect.top) * scaleY;
+  const hit = hexHit(mx, my);
+  if (hit) handleClick(hit[0], hit[1], true);
+});
+
+// Touch support (long press = flag)
+let touchTimer = null;
+let touchMoved = false;
+canvas.addEventListener('touchstart', e => {
+  touchMoved = false;
+  const t = e.touches[0];
+  touchTimer = setTimeout(() => {
+    if (!touchMoved) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      const mx = (t.clientX - rect.left) * scaleX;
+      const my = (t.clientY - rect.top) * scaleY;
+      const hit = hexHit(mx, my);
+      if (hit) { handleClick(hit[0], hit[1], true); }
+    }
+  }, 500);
+}, {passive:true});
+canvas.addEventListener('touchmove', () => { touchMoved = true; }, {passive:true});
+canvas.addEventListener('touchend', e => {
+  clearTimeout(touchTimer);
+  if (touchMoved) return;
+  const t = e.changedTouches[0];
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const mx = (t.clientX - rect.left) * scaleX;
+  const my = (t.clientY - rect.top) * scaleY;
+  const hit = hexHit(mx, my);
+  if (hit) handleClick(hit[0], hit[1], false);
+});
+
+// Init
+setDifficulty('easy');
+</script>
+</body>
+</html>
